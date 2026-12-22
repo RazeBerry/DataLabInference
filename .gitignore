@@ -1,0 +1,16 @@
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.venv/
+dist/
+build/
+*.egg-info/
+.build/
+.DS_Store
+out/
+tmp/
+*.gguf
+*.pdf
+*.png
+*.jsonl

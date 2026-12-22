@@ -1,0 +1,414 @@
+--- a/src/ggml-metal/ggml-metal-device.h
++++ b/src/ggml-metal/ggml-metal-device.h
+@@ -207,7 +207,8 @@
+         bool has_mask,
+         bool has_sinks,
+         bool has_bias,
+-        bool has_scap);
++        bool has_scap,
++        bool has_kvpad);
+ 
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext(
+         ggml_metal_library_t lib,
+@@ -311,6 +312,7 @@
+     bool has_unified_memory;
+     bool has_bfloat;
+     bool has_tensor;
++    bool has_tensor_mm;
+     bool use_residency_sets;
+     bool use_shared_buffers;
+ 
+--- a/src/ggml-metal/ggml-metal-device.cpp
++++ b/src/ggml-metal/ggml-metal-device.cpp
+@@ -994,7 +994,7 @@
+ 
+     const ggml_metal_device_props * props_dev = ggml_metal_device_get_props(ggml_metal_library_get_device(lib));
+ 
+-    const bool has_tensor = props_dev->has_tensor;
++    const bool has_tensor = props_dev->has_tensor_mm;
+ 
+     const bool prec_bf16 = props_dev->has_bfloat &&
+         ggml_prec_get_src(op, 1) == GGML_PREC_BF16 && tsrc1 == GGML_TYPE_F32 &&
+@@ -1350,7 +1350,7 @@
+ 
+     const bool bc_inp = op->src[0]->ne[0] % 32 != 0;
+ 
+-    const bool use_tensor = props_dev->has_tensor && !prec_f32;
++    const bool use_tensor = props_dev->has_tensor_mm && !prec_f32;
+ 
+     const char * infix = use_tensor ? "_tensor" : "";
+     const char * suffix = prec_f32 ? "_prec_f32" : (prec_bf16 ? "_prec_bf16" : "");
+@@ -1944,7 +1944,8 @@
+         bool has_mask,
+         bool has_sinks,
+         bool has_bias,
+-        bool has_scap) {
++        bool has_scap,
++        bool has_kvpad) {
+     assert(op->op == GGML_OP_FLASH_ATTN_EXT);
+ 
+     char base[256];
+@@ -1956,7 +1957,7 @@
+     const char * type = op->src[1]->type == GGML_TYPE_BF16 ? "bf16" : "f16";
+ 
+     snprintf(base, 256, "kernel_flash_attn_ext_tensor_%s_dk%d_dv%d", type, dk, dv);
+-    snprintf(name, 256, "%s_mask=%d_sinks=%d_bias=%d_scap=%d", base, has_mask, has_sinks, has_bias, has_scap);
++    snprintf(name, 256, "%s_mask=%d_sinks=%d_bias=%d_scap=%d_kvpad=%d", base, has_mask, has_sinks, has_bias, has_scap, has_kvpad);
+ 
+     ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
+     if (!res.pipeline) {
+@@ -1966,6 +1967,7 @@
+         ggml_metal_cv_set_bool(cv, has_sinks, FC_FLASH_ATTN_EXT_TENSOR + 1);
+         ggml_metal_cv_set_bool(cv, has_bias,  FC_FLASH_ATTN_EXT_TENSOR + 2);
+         ggml_metal_cv_set_bool(cv, has_scap,  FC_FLASH_ATTN_EXT_TENSOR + 3);
++        ggml_metal_cv_set_bool(cv, has_kvpad, FC_FLASH_ATTN_EXT_TENSOR + 4);
+ 
+         res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
+ 
+@@ -2603,7 +2605,7 @@
+     char base[256];
+     char name[256];
+ 
+-    const bool has_tensor = ggml_metal_device_get_props(ggml_metal_library_get_device(lib))->has_tensor;
++    const bool has_tensor = ggml_metal_device_get_props(ggml_metal_library_get_device(lib))->has_tensor_mm;
+ 
+     if (has_tensor) {
+         // nr0 output positions per threadgroup, nr1 output channels, same tiles as kernel_mul_mm
+--- a/src/ggml-metal/ggml-metal-device.m
++++ b/src/ggml-metal/ggml-metal-device.m
+@@ -1112,7 +1112,9 @@
+     return "GGML_METAL_DEVICE_GENERIC";
+ }
+ 
+-static bool ggml_metal_has_tensor(id<MTLDevice> device) {
++static bool ggml_metal_has_tensor(id<MTLDevice> device, bool * out_has_tensor_mm) {
++    *out_has_tensor_mm = false;
++
+     if (![device supportsFamily:MTLGPUFamilyMetal4_GGML]) {
+         return false;
+     }
+@@ -1122,21 +1124,20 @@
+     }
+ 
+     if (getenv("GGML_METAL_TENSOR_ENABLE") != NULL) {
++        *out_has_tensor_mm = true;
+         return true;
+     }
+ 
+-    // enable the tensor API by default for M5+ and A19+
+-    // disable it for older chips because with the current implementation it is not useful
+-    // - M2 Ultra:   ~5% slower
+-    // - M4, M4 Max: no significant difference
+-    //
+-    // TODO: try to update the tensor API kernels to at least match the simdgroup performance
++    // enable full tensor API (FA + MM) by default for M5+ and A19+
+     if ([device supportsFamily:MTLGPUFamilyApple10_GGML]) {
++        *out_has_tensor_mm = true;
+         return true;
+     }
+ 
+-    GGML_LOG_INFO("%s: tensor API disabled for pre-M5 and pre-A19 devices\n", __func__);
+-    return false;
++    // pre-M5 Metal4 devices (e.g. M4): enable tensor FlashAttention (Q=32),
++    // while keeping faster simdgroup mul_mm / conv_2d unless explicitly overridden
++    GGML_LOG_INFO("%s: tensor FA enabled (tensor MM disabled) for pre-M5 Metal4 device\n", __func__);
++    return true;
+ }
+ 
+ ggml_metal_device_t ggml_metal_device_init(int device, int n_devices) {
+@@ -1175,7 +1176,7 @@
+                     dev->props.has_bfloat = false;
+                 }
+ 
+-                dev->props.has_tensor = ggml_metal_has_tensor(dev->mtl_device);
++                dev->props.has_tensor = ggml_metal_has_tensor(dev->mtl_device, &dev->props.has_tensor_mm);
+ 
+                 // double-check that the tensor API compiles
+                 if (dev->props.has_tensor) {
+@@ -1215,12 +1216,14 @@
+                     ggml_metal_library_t lib = ggml_metal_library_init_from_source(dev, src_tensor_f16, false);
+                     if (lib == NULL) {
+                         GGML_LOG_WARN("%s: - the tensor API is not supported in this environment - disabling\n", __func__);
+-                        dev->props.has_tensor = false;
++                        dev->props.has_tensor    = false;
++                        dev->props.has_tensor_mm = false;
+                     } else {
+                         struct ggml_metal_pipeline_with_params ppl = ggml_metal_library_compile_pipeline(lib, "dummy_kernel", "dummy_kernel", nil);
+                         if (!ppl.pipeline) {
+                             GGML_LOG_WARN("%s: - the tensor API is not supported in this environment - disabling\n", __func__);
+-                            dev->props.has_tensor = false;
++                            dev->props.has_tensor    = false;
++                            dev->props.has_tensor_mm = false;
+                         }
+ 
+                         ggml_metal_library_free(lib);
+@@ -1228,7 +1231,7 @@
+                 }
+ 
+                 // try to compile a dummy kernel to determine if the tensor API is supported for bfloat
+-                if (dev->props.has_tensor && dev->props.has_bfloat) {
++                if (dev->props.has_tensor_mm && dev->props.has_bfloat) {
+                     const char * src_tensor_bf16 = "\n"
+                         "#include <metal_stdlib> \n"
+                         "#include <metal_tensor> \n"
+@@ -1369,7 +1372,7 @@
+                 GGML_LOG_INFO("%s: simdgroup matrix mul. = %s\n", __func__, dev->props.has_simdgroup_mm        ? "true" : "false");
+                 GGML_LOG_INFO("%s: has unified memory    = %s\n", __func__, dev->props.has_unified_memory      ? "true" : "false");
+                 GGML_LOG_INFO("%s: has bfloat            = %s\n", __func__, dev->props.has_bfloat              ? "true" : "false");
+-                GGML_LOG_INFO("%s: has tensor            = %s\n", __func__, dev->props.has_tensor              ? "true" : "false");
++                GGML_LOG_INFO("%s: has tensor            = %s (mm = %s)\n", __func__, dev->props.has_tensor ? "true" : "false", dev->props.has_tensor_mm ? "true" : "false");
+                 GGML_LOG_INFO("%s: use residency sets    = %s\n", __func__, dev->props.use_residency_sets      ? "true" : "false");
+                 GGML_LOG_INFO("%s: use shared buffers    = %s\n", __func__, dev->props.use_shared_buffers      ? "true" : "false");
+ 
+@@ -2056,7 +2059,8 @@
+ }
+ 
+ static void ggml_metal_device_disable_tensor(ggml_metal_device_t dev) {
+-    dev->props.has_tensor = false;
++    dev->props.has_tensor    = false;
++    dev->props.has_tensor_mm = false;
+ }
+ 
+ struct ggml_metal_fusion_info * ggml_metal_device_get_fusion_info(ggml_metal_device_t dev) {
+--- a/src/ggml-metal/ggml-metal-ops.cpp
++++ b/src/ggml-metal/ggml-metal-ops.cpp
+@@ -1896,7 +1896,9 @@
+         ggml_metal_encoder_set_buffer(enc, ggml_metal_get_buffer_id(op->src[1]), 2);
+         ggml_metal_encoder_set_buffer(enc, bid_dst, 3);
+ 
+-        ggml_metal_encoder_dispatch_threadgroups(enc, ne01, ne1, ne02, 1, 1, 1);
++        const int max_th = ggml_metal_pipeline_max_theads_per_threadgroup(pipeline);
++        const int nth = std::max(1, std::min((int) ne01, std::min(256, max_th)));
++        ggml_metal_encoder_dispatch_threadgroups(enc, (ne01 + nth - 1)/nth, ne1, ne02, nth, 1, 1);
+     }
+ 
+     if (n_fuse > 1 && ggml_metal_fusion_info_debug(ctx->finfo) > 1) {
+@@ -3389,10 +3391,8 @@
+         return false;
+     }
+ 
+-    // with kv_rows, the attention runs over the compacted row lists (padded to 256), not over the cache
+-    const int64_t ne11_attn = op->src[5] ? op->src[5]->ne[0] : op->src[1]->ne[1];
+-
+-    return ne11_attn % OP_FLASH_ATTN_EXT_TENSOR_NCPSG == 0;
++    // non-multiple-of-64 ne11_attn is handled via kernel_flash_attn_ext_pad + FC_flash_attn_ext_tensor_has_kvpad
++    return true;
+ }
+ 
+ // returns the n_kv_max hint if the sparse path is available for this op, or 0 otherwise
+@@ -3964,6 +3964,48 @@
+         const int ncpsg = OP_FLASH_ATTN_EXT_TENSOR_NCPSG; // cache values per threadgroup
+         const int nsg   = OP_FLASH_ATTN_EXT_TENSOR_NSG;
+ 
++        bool need_sync = false;
++
++        const bool has_kvpad = ne11_attn % ncpsg != 0;
++
++        if (has_kvpad) {
++            assert(ggml_metal_op_flash_attn_ext_extra_pad(op) != 0);
++
++            ggml_metal_kargs_flash_attn_ext_pad args0 = {
++                /*.ne11    =*/ (int32_t) ne11_attn,
++                /*.ne_12_2 =*/ ne12,
++                /*.ne_12_3 =*/ has_rows ? ne03 : ne13,
++                /*.nb11    =*/ nb11_attn,
++                /*.nb12    =*/ nb12_attn,
++                /*.nb13    =*/ nb13_attn,
++                /*.nb21    =*/ nb21_attn,
++                /*.nb22    =*/ nb22_attn,
++                /*.nb23    =*/ nb23_attn,
++                /*.ne31    =*/ ne31,
++                /*.ne32    =*/ ne32,
++                /*.ne33    =*/ ne33,
++                /*.nb31    =*/ nb31,
++                /*.nb32    =*/ nb32,
++                /*.nb33    =*/ nb33,
++            };
++
++            auto pipeline0 = ggml_metal_library_get_pipeline_flash_attn_ext_pad(lib, op, has_mask, ncpsg);
++
++            ggml_metal_encoder_set_pipeline(enc, pipeline0);
++            ggml_metal_encoder_set_bytes   (enc, &args0, sizeof(args0), 0);
++            ggml_metal_encoder_set_buffer  (enc, bid_k,    1);
++            ggml_metal_encoder_set_buffer  (enc, bid_v,    2);
++            ggml_metal_encoder_set_buffer  (enc, bid_src3, 3);
++            ggml_metal_encoder_set_buffer  (enc, bid_pad,  4);
++
++            assert(ne12 == ne22);
++            assert(ne13 == ne23);
++
++            ggml_metal_encoder_dispatch_threadgroups(enc, ncpsg, std::max(ne12, ne32), std::max(has_rows ? ne03 : ne13, ne33), 32, 1, 1);
++
++            need_sync = true;
++        }
++
+         if (has_mask) {
+             assert(ggml_metal_op_flash_attn_ext_extra_blk(op) != 0);
+ 
+@@ -3990,6 +4032,10 @@
+ 
+             ggml_metal_encoder_dispatch_threadgroups(enc, nblk0, nblk1, ne32*ne33, 32, 1, 1);
+ 
++            need_sync = true;
++        }
++
++        if (need_sync) {
+             ggml_metal_op_concurrency_reset(ctx);
+         }
+ 
+@@ -4034,7 +4080,7 @@
+         // shared memory layout: queries (16-bit), scores (float), probabilities (16-bit), row scale (float), rescale flag (int)
+         const size_t smem = GGML_PAD(nqptg*ne00*sizeof(ggml_fp16_t) + nqptg*ncpsg*(sizeof(float) + sizeof(ggml_fp16_t)) + nqptg*sizeof(float) + sizeof(int32_t), 16);
+ 
+-        auto pipeline = ggml_metal_library_get_pipeline_flash_attn_ext_tensor(lib, op, has_mask, has_sinks, has_bias, has_scap);
++        auto pipeline = ggml_metal_library_get_pipeline_flash_attn_ext_tensor(lib, op, has_mask, has_sinks, has_bias, has_scap, has_kvpad);
+ 
+         GGML_ASSERT(nsg*32 <= ggml_metal_pipeline_max_theads_per_threadgroup(pipeline));
+         GGML_ASSERT(smem <= props_dev->max_theadgroup_memory_size);
+@@ -4048,6 +4094,7 @@
+         ggml_metal_encoder_set_buffer  (enc, bid_src4, 5);
+         ggml_metal_encoder_set_buffer  (enc, bid_blk,  6);
+         ggml_metal_encoder_set_buffer  (enc, bid_dst,  7);
++        ggml_metal_encoder_set_buffer  (enc, bid_pad,  8);
+ 
+         ggml_metal_encoder_set_threadgroup_memory_size(enc, smem, 0);
+ 
+@@ -5192,7 +5239,7 @@
+ 
+         ggml_metal_encoder_set_threadgroup_memory_size(enc, pipeline.smem, 0);
+ 
+-        if (props_dev->has_tensor) {
++        if (props_dev->has_tensor_mm) {
+             // per image: nr0 positions times nr1 channels per threadgroup
+             const int64_t OHW = ne1*ne0;
+             ggml_metal_encoder_dispatch_threadgroups(enc, (OC + nr1 - 1)/nr1, (OHW + nr0 - 1)/nr0, ne3*nsplit, 32, nsg, 1);
+--- a/src/ggml-metal/kernels/ssm.metal
++++ b/src/ggml-metal/kernels/ssm.metal
+@@ -12,9 +12,13 @@
+         uint3 tgpig[[threadgroup_position_in_grid]],
+         uint3 tpitg[[thread_position_in_threadgroup]],
+         uint3   ntg[[threads_per_threadgroup]]) {
+-    const int64_t ir = tgpig.x;
++    const int64_t ir = (int64_t) tgpig.x*ntg.x + tpitg.x;
+     const int64_t i2 = tgpig.y;
+     const int64_t i3 = tgpig.z;
++
++    if (ir >= args.ne01) {
++        return;
++    }
+ 
+     const int64_t nc  = FC_ssm_conv_nc;
+   //const int64_t ncs = args.ne00;
+@@ -43,9 +47,13 @@
+         uint3 tgpig[[threadgroup_position_in_grid]],
+         uint3 tpitg[[thread_position_in_threadgroup]],
+         uint3   ntg[[threads_per_threadgroup]]) {
+-    const int64_t ir = tgpig.x;
++    const int64_t ir = (int64_t) tgpig.x*ntg.x + tpitg.x;
+     const int64_t i2 = tgpig.y;
+     const int64_t i3 = tgpig.z;
++
++    if (ir >= args.ne01) {
++        return;
++    }
+ 
+     const int64_t nc  = FC_ssm_conv_nc;
+   //const int64_t ncs = args.ne00;
+--- a/src/ggml-metal/kernels/fa_tensor.metal
++++ b/src/ggml-metal/kernels/fa_tensor.metal
+@@ -6,6 +6,7 @@
+ constant bool FC_flash_attn_ext_tensor_has_sinks [[function_constant(FC_FLASH_ATTN_EXT_TENSOR + 1)]];
+ constant bool FC_flash_attn_ext_tensor_has_bias  [[function_constant(FC_FLASH_ATTN_EXT_TENSOR + 2)]];
+ constant bool FC_flash_attn_ext_tensor_has_scap  [[function_constant(FC_FLASH_ATTN_EXT_TENSOR + 3)]];
++constant bool FC_flash_attn_ext_tensor_has_kvpad [[function_constant(FC_FLASH_ATTN_EXT_TENSOR + 4)]];
+ 
+ // ref: https://arxiv.org/pdf/2307.08691.pdf
+ template<
+@@ -24,6 +25,7 @@
+         device const char * sinks,
+         device const char * blk,
+         device       char * dst,
++        device const char * pad,
+         threadgroup  char * shmem [[threadgroup(0)]],
+         uint3  tgpig [[threadgroup_position_in_grid]],
+         ushort tiisg [[thread_index_in_simdgroup]],
+@@ -53,13 +55,14 @@
+ 
+     q += iq1*args.nb01 + iq2*args.nb02 + iq3*args.nb03;
+ 
+-    {
+-        const int ikv2 = iq2/(args.ne02/args.ne_12_2);
+-        const int ikv3 = iq3/(args.ne03/args.ne_12_3);
+-
+-        k += ikv2*args.nb12 + ikv3*args.nb13;
+-        v += ikv2*args.nb22 + ikv3*args.nb23;
+-    }
++    const int ikv2 = iq2/(args.ne02/args.ne_12_2);
++    const int ikv3 = iq3/(args.ne03/args.ne_12_3);
++
++    k += ikv2*args.nb12 + ikv3*args.nb13;
++    v += ikv2*args.nb22 + ikv3*args.nb23;
++
++    device const char * k_pad_h = pad + args.nb11*C*(ikv2 + args.ne_12_2*ikv3);
++    device const char * v_pad_h = pad + args.nb11*C*args.ne_12_2*args.ne_12_3 + args.nb21*C*(ikv2 + args.ne_12_2*ikv3);
+ 
+     // with softcap the scale is small (scale/softcap), so it is applied to the scores to keep the precision of Q
+     const float qscale = FC_flash_attn_ext_tensor_has_scap ? 1.0f : args.scale;
+@@ -143,7 +146,6 @@
+ 
+     threadgroup_barrier(mem_flags::mem_threadgroup);
+ 
+-    // the host guarantees ne11 % C == 0
+     for (int ic0 = 0, ic = 0; ic < args.ne11; ++ic0, ic += C) {
+         char blk_cur = 1;
+ 
+@@ -155,9 +157,12 @@
+             }
+         }
+ 
++        const bool is_tail = FC_flash_attn_ext_tensor_has_kvpad && (ic + C > args.ne11);
++
+         // Q*K^T
+         {
+-            auto tk = tensor((device T *) (k + (uint64_t) ic*args.nb11), dextents<int32_t, 2>(DK, C), array<int, 2>({1, sk}));
++            device T * k_ptr = (device T *) (is_tail ? k_pad_h : (k + (uint64_t) ic*args.nb11));
++            auto tk = tensor(k_ptr, dextents<int32_t, 2>(DK, C), array<int, 2>({1, sk}));
+ 
+             mm_qk.run(tq, tk, ts);
+         }
+@@ -181,8 +186,24 @@
+             }
+ 
+             if (FC_flash_attn_ext_tensor_has_mask && blk_cur != 2 && iq1 + j < args.ne31) {
++                if (is_tail) {
++                    FOR_UNROLL (short ii = 0; ii < NC; ++ii) {
++                        if (ic + ii*NW + tiisg < args.ne11) {
++                            s[ii] += slope*(float) pm[jj][ic + ii*NW + tiisg];
++                        }
++                    }
++                } else {
++                    FOR_UNROLL (short ii = 0; ii < NC; ++ii) {
++                        s[ii] += slope*(float) pm[jj][ic + ii*NW + tiisg];
++                    }
++                }
++            }
++
++            if (is_tail) {
+                 FOR_UNROLL (short ii = 0; ii < NC; ++ii) {
+-                    s[ii] += slope*(float) pm[jj][ic + ii*NW + tiisg];
++                    if (ic + ii*NW + tiisg >= args.ne11) {
++                        s[ii] = -INFINITY;
++                    }
+                 }
+             }
+ 
+@@ -236,7 +257,8 @@
+         }
+ 
+         {
+-            auto tv = tensor((device T *) (v + (uint64_t) ic*args.nb21), dextents<int32_t, 2>(DV, C), array<int, 2>({1, sv}));
++            device T * v_ptr = (device T *) (is_tail ? v_pad_h : (v + (uint64_t) ic*args.nb21));
++            auto tv = tensor(v_ptr, dextents<int32_t, 2>(DV, C), array<int, 2>({1, sv}));
+ 
+             mm_pv.run(tp, tv, co);
+         }

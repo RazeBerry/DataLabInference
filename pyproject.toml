@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "datalab-inference"
+version = "0.1.0"
+description = "Fast, low-RAM Apple Silicon inference engine for Datalab / Surya OCR GGUF models (managed server + zero-HTTP native C++ backends)"
+readme = "README.md"
+license = {text = "Apache-2.0"}
+requires-python = ">=3.11"
+dependencies = [
+    "pillow>=10.0",
+    "pypdfium2>=4.0",
+]
+
+[project.optional-dependencies]
+surya = [
+    "surya-ocr>=0.23.0",
+]
+dev = [
+    "pytest>=8.0",
+]
+
+[project.scripts]
+datalab-infer = "datalab_inference.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
