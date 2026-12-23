@@ -363,8 +363,8 @@ def test_server_backend(scans, tmp_path, monkeypatch, auto_crop):
     check_results(tmp_path / "out", ink)
 
 
-def test_failed_page_is_reported_full_size(scans, tmp_path, monkeypatch):
-    folder, _ = scans
+def test_failed_page_is_reported_full_size_and_retried_on_rerun(scans, tmp_path, monkeypatch):
+    folder, ink = scans
 
     class DeadClient:
         def __init__(self, url):
@@ -378,3 +378,18 @@ def test_failed_page_is_reported_full_size(scans, tmp_path, monkeypatch):
     assert cli.main([str(folder), "-o", str(out), "--url", "http://127.0.0.1:1/v1", "--auto-crop"]) == 1
     block = json.loads((out / "a" / "results.json").read_text())["a"][0]["blocks"][0]
     assert block["error"] and block["bbox"] == [0.0, 0.0, 1588.0, 2246.0]
+
+    calls = []
+
+    class LiveClient(DeadClient):
+        def generate(self, png_bytes, prompt, max_tokens):
+            import io
+
+            calls.append(prompt)
+            return server_backend.Generation(raw=fake_ocr(Image.open(io.BytesIO(png_bytes))), finish_reason="stop")
+
+    monkeypatch.setattr(server_backend, "StreamingClient", LiveClient)
+    for _ in range(2):  # the first rerun recovers the page, the second resumes it from the checkpoint
+        assert cli.main([str(folder), "-o", str(out), "--url", "http://127.0.0.1:1/v1", "--auto-crop"]) == 0
+        check_results(out, ink)
+        assert len(calls) == 1

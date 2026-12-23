@@ -373,7 +373,7 @@ def run_server_backend(
         for line in ckpt_path.read_text(encoding="utf-8").splitlines():
             if line.strip():
                 rec = json.loads(line)
-                if not rec.get("error"):
+                if not any(block["error"] for block in rec["page"]["blocks"]):
                     done_pages[rec["key"]] = rec["page"]
 
     ctx_mgr = (
