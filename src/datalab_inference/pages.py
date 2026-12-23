@@ -11,6 +11,8 @@ from typing import Optional, Tuple
 
 from PIL import Image, ImageChops, UnidentifiedImageError
 
+from .auto_crop import Box, auto_crop_margins
+
 log = logging.getLogger("datalab_inference.pages")
 
 DPI = 192
@@ -150,6 +152,18 @@ def single_channel_if_grey(image: Image.Image) -> Image.Image:
         if ImageChops.difference(r, g).getbbox() or ImageChops.difference(r, b).getbbox():
             return image
     return image.getchannel(0)
+
+
+def prepare_page(img: Image.Image, auto_crop: bool = False) -> tuple[Optional[Image.Image], Optional[Box]]:
+    """Return (image to send, crop box). The image is None for a blank page, the box None when uncropped."""
+    full_area, box = img.width * img.height, None
+    if auto_crop and not is_blank_region(img):
+        img, box = auto_crop_margins(img)
+    # A crop gets only its share of the page's pixel budget, so it keeps the whole page's scale and
+    # the trimmed area is saved as vision tokens instead of being spent on enlarging the rest.
+    share = img.width * img.height / full_area
+    scaled = scale_to_fit(img, max_size=(round(3072 * share), 2048))
+    return (None if is_blank_region(scaled) else scaled), box
 
 
 def encode_png(image: Image.Image, level: int = 1) -> bytes:

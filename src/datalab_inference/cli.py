@@ -47,6 +47,12 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--mmproj", type=Path, help="Override path to multimodal projector GGUF")
     ap.add_argument("--prompt", help="Override full-page OCR prompt")
     ap.add_argument("--dpi", type=int, default=192, help="PDF render DPI (default: 192)")
+    ap.add_argument(
+        "--auto-crop",
+        action="store_true",
+        help="Trim blank page margins before inference when that saves at least 15%% of the page area "
+        "(output coordinates stay in full-page pixels)",
+    )
     ap.add_argument("--slots", type=int, help="Override concurrent slot count")
     ap.add_argument("--ctx-size", type=int, help="Override unified KV context size")
     ap.add_argument("--q8-kv", action="store_true", help="Force Q8_0 KV cache quantization")
@@ -81,7 +87,9 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     profile = RUNTIME_PROFILES[args.profile]
     if args.slots is not None:
-        profile = replace(profile, slots=args.slots, client_workers=args.slots + 2)
+        # Extra slots get the profile's KV budget per slot, so they do not run the shared context out of cells.
+        ctx_size = max(profile.ctx_size, profile.ctx_size // profile.slots * args.slots)
+        profile = replace(profile, slots=args.slots, client_workers=args.slots + 2, ctx_size=ctx_size)
     if args.ctx_size is not None:
         profile = replace(profile, ctx_size=args.ctx_size)
     if args.q8_kv:
@@ -102,6 +110,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             prompt_override=args.prompt,
             server_url=args.url,
             use_metal_patch=use_patch,
+            auto_crop=args.auto_crop,
         )
     else:
         preset, model_path, mmproj_path = resolve_model_paths(args.preset, args.model, args.mmproj)
@@ -117,6 +126,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 dpi=args.dpi,
                 prompt_override=args.prompt,
                 use_metal_patch=use_patch,
+                auto_crop=args.auto_crop,
             )
         else:
             summary = run_native_backend(
@@ -130,6 +140,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 dpi=args.dpi,
                 prompt_override=args.prompt,
                 use_metal_patch=use_patch,
+                auto_crop=args.auto_crop,
                 verbose=args.verbose,
             )
 

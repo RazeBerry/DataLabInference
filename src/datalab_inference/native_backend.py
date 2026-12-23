@@ -11,7 +11,8 @@ from typing import Optional
 
 from PIL import Image
 
-from .pages import PageSource, is_blank_region, scale_to_fit
+from .auto_crop import Box, region_size, remap_page_bboxes
+from .pages import PageSource, prepare_page
 from .parser import build_full_page, clean_html, make_block, make_page, parse_full_page
 from .presets import ModelPreset, RuntimeProfile
 
@@ -44,6 +45,7 @@ def run_native_backend(
     prompt_override: Optional[str] = None,
     use_metal_patch: bool = True,
     verbose: bool = False,
+    auto_crop: bool = False,
 ) -> dict:
     """Run full-page OCR in a single native C++ process (no HTTP server, no base64 overhead)."""
     t0 = time.monotonic()
@@ -58,7 +60,7 @@ def run_native_backend(
         tasks_path = tmp_dir / "tasks.jsonl"
         out_jsonl = tmp_dir / "out.jsonl"
 
-        meta: dict[str, tuple[int, tuple[int, int], Optional[Path]]] = {}
+        meta: dict[str, tuple[tuple[int, int], Optional[Box], Optional[Path]]] = {}
         blank_pages: set[str] = set()
         n_tasks = 0
 
@@ -68,15 +70,15 @@ def run_native_backend(
                 for pos, ref in enumerate(refs):
                     img = source.load(ref)
                     orig_size = img.size
-                    scaled = scale_to_fit(img)
+                    scaled, crop_box = prepare_page(img, auto_crop)
                     pid = f"p{pos}"
-                    if is_blank_region(scaled):
+                    if scaled is None:
                         blank_pages.add(pid)
-                        meta[pid] = (pos, orig_size, None)
+                        meta[pid] = (orig_size, None, None)
                     else:
                         img_path = img_dir / f"{pid}.png"
                         scaled.save(img_path, format="PNG", compress_level=1)
-                        meta[pid] = (pos, orig_size, img_path)
+                        meta[pid] = (orig_size, crop_box, img_path)
                         fp.write(json.dumps({"page_id": pid, "image_path": str(img_path)}) + "\n")
                         n_tasks += 1
 
@@ -123,7 +125,7 @@ def run_native_backend(
         total_tokens = 0
         for pos, ref in enumerate(refs):
             pid = f"p{pos}"
-            _, orig_size, img_path = meta[pid]
+            orig_size, crop_box, img_path = meta[pid]
             if pid in blank_pages:
                 page_dict = make_page([], orig_size)
             else:
@@ -131,15 +133,17 @@ def run_native_backend(
                 total_tokens += int(rec.get("tokens", 0))
                 raw = rec["raw"]
                 fr = rec.get("finish_reason", "stop")
+                region = region_size(crop_box, orig_size)
                 with Image.open(img_path) as sent:
-                    page_dict = build_full_page(raw, fr, orig_size, sent)
+                    page_dict = build_full_page(raw, fr, region, sent)
                 if page_dict is None:
                     parsed = parse_full_page(raw)
                     blocks = [
-                        make_block(b.bbox, orig_size, b.label, idx, clean_html(b.html), 1.0)
+                        make_block(b.bbox, region, b.label, idx, clean_html(b.html), 1.0)
                         for idx, b in enumerate(parsed)
                     ]
-                    page_dict = make_page(blocks, orig_size)
+                    page_dict = make_page(blocks, region)
+                remap_page_bboxes(page_dict, crop_box, orig_size)
             page_dict["page"] = (ref.index + 1) if ref.index is not None else (pos + 1)
             by_name.setdefault(ref.name, []).append(page_dict)
 

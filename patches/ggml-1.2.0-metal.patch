@@ -20,7 +20,26 @@
  
 --- a/src/ggml-metal/ggml-metal-device.cpp
 +++ b/src/ggml-metal/ggml-metal-device.cpp
-@@ -994,7 +994,7 @@
+@@ -916,11 +916,18 @@
+     } else if (ne01 <= GGML_METAL_MMA_MANY_ROWS) {
+         nsg = GGML_METAL_MMA_NSG_MID_ROWS;
+     }
++    // Q8_0 decode matrices >= 512 rows run faster at nsg=8, nt=2 across B=8..16
++    if (type == GGML_TYPE_Q8_0 && ne01 >= 512) {
++        nsg = 8;
++    }
+     res.nsg = ggml_metal_halve_to_limit(nsg, n_steps);
+ 
+     const int64_t nt_smem   = GGML_METAL_MMA_SMEM_MAX/(int64_t) ggml_metal_mul_mv_mma_smem(res.nsg, 1, res.rt);
+     const int64_t nt_rows   = ne01/(GGML_METAL_MIN_THREADGROUPS*GGML_METAL_MMA_TILE);
+     res.nt = ggml_metal_halve_to_limit(GGML_METAL_MMA_NT_MAX, std::min(nt_smem, nt_rows));
++    if (type == GGML_TYPE_Q8_0 && ne01 >= 512 && nt_smem >= 2) {
++        res.nt = 2;
++    }
+ 
+     return res;
+ }
+@@ -994,7 +1001,7 @@
  
      const ggml_metal_device_props * props_dev = ggml_metal_device_get_props(ggml_metal_library_get_device(lib));
  
@@ -196,6 +215,21 @@
  }
  
  // returns the n_kv_max hint if the sparse path is available for this op, or 0 otherwise
+@@ -3611,9 +3611,10 @@
+ size_t ggml_metal_op_flash_attn_ext_extra_kv_f16(const ggml_tensor * op) {
+     assert(op->op == GGML_OP_FLASH_ATTN_EXT);
+ 
+-    // note: always reserve the temp buffer to avoid graph reallocations
+-    //if (!ggml_metal_op_flash_attn_ext_use_kv_f16(op)) {
+-    //    return 0;
+-    //}
++    // only a quantized KV is ever dequantized into this buffer
++    // note: for a quantized KV always reserve it, regardless of the batch size, to avoid graph reallocations
++    if (!ggml_is_quantized(op->src[1]->type)) {
++        return 0;
++    }
+ 
+     GGML_TENSOR_LOCALS( int32_t, ne2, op->src[2], ne);
 @@ -3964,6 +3964,48 @@
          const int ncpsg = OP_FLASH_ATTN_EXT_TENSOR_NCPSG; // cache values per threadgroup
          const int nsg   = OP_FLASH_ATTN_EXT_TENSOR_NSG;
@@ -402,7 +436,7 @@
                  }
              }
  
-@@ -236,7 +257,8 @@
+@@ -236,12 +257,17 @@
          }
  
          {
@@ -412,3 +446,13 @@
  
              mm_pv.run(tp, tv, co);
          }
+ 
+-        threadgroup_barrier(mem_flags::mem_threadgroup);
++        // no barrier here: until the barrier after the next Q*K^T, the next iteration only reads sq and writes ss,
++        // while the reads above are from sp, sr and sf
+     }
++
++    // sr is overwritten below, while other threads can still be reading it in the last iteration
++    threadgroup_barrier(mem_flags::mem_threadgroup);
+ 
+     FOR_UNROLL (short jj = 0; jj < NQ; ++jj) {

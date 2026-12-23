@@ -24,7 +24,8 @@ from urllib.parse import urlsplit
 
 from PIL import Image
 
-from .pages import PageRef, PageSource, detect_repeat_token, encode_png, is_blank_region, is_runaway, scale_to_fit
+from .auto_crop import region_size, remap_page_bboxes
+from .pages import PageRef, PageSource, detect_repeat_token, encode_png, is_runaway, prepare_page
 from .parser import build_full_page, clean_html, make_block, make_page, strip_end_marker
 from .presets import ModelPreset, RuntimeProfile
 
@@ -359,6 +360,7 @@ def run_server_backend(
     prompt_override: Optional[str] = None,
     server_url: Optional[str] = None,
     use_metal_patch: bool = True,
+    auto_crop: bool = False,
 ) -> dict:
     """Run full-page OCR via managed patched llama-server (or existing --url) with resumable JSONL checkpoints."""
     t0 = time.monotonic()
@@ -404,12 +406,12 @@ def run_server_backend(
                 for pos, ref in pending:
                     img = source.load(ref)
                     orig_size = img.size
-                    scaled = scale_to_fit(img)
-                    if is_blank_region(scaled):
+                    scaled, crop_box = prepare_page(img, auto_crop)
+                    if scaled is None:
                         q.put((pos, ref, orig_size, None, None), 0)
                     else:
                         png_bytes = encode_png(scaled, level=1)
-                        q.put((pos, ref, orig_size, scaled.size, png_bytes), len(png_bytes))
+                        q.put((pos, ref, orig_size, crop_box, png_bytes), len(png_bytes))
             finally:
                 q.close()
 
@@ -419,20 +421,22 @@ def run_server_backend(
                 item = q.get()
                 if item is None:
                     return
-                pos, ref, orig_size, scaled_size, png_bytes = item
+                pos, ref, orig_size, crop_box, png_bytes = item
                 if png_bytes is None:
                     page_dict = make_page([], orig_size)
                     gen_tokens = 0
                 else:
                     gen = client.generate(png_bytes, prompt, preset.max_tokens_full_page)
                     gen_tokens = gen.tokens
+                    region = region_size(crop_box, orig_size)
                     import io
 
                     with Image.open(io.BytesIO(png_bytes)) as sent_img:
-                        page_dict = build_full_page(gen.raw, gen.finish_reason, orig_size, sent_img)
+                        page_dict = build_full_page(gen.raw, gen.finish_reason, region, sent_img)
                     if page_dict is None:
                         if gen.error:
                             errors.append(f"{ref.key}: {gen.error}")
+                            crop_box = None  # a failed page is reported as one full-page block
                             page_dict = make_page(
                                 [make_block((0, 0, 1000, 1000), orig_size, "Text", 0, "", 0.0, error=True)],
                                 orig_size,
@@ -443,10 +447,11 @@ def run_server_backend(
 
                             parsed = parse_full_page(gen.raw)
                             blocks = [
-                                make_block(b.bbox, orig_size, b.label, idx, clean_html(b.html), 1.0)
+                                make_block(b.bbox, region, b.label, idx, clean_html(b.html), 1.0)
                                 for idx, b in enumerate(parsed)
                             ]
-                            page_dict = make_page(blocks, orig_size)
+                            page_dict = make_page(blocks, region)
+                    remap_page_bboxes(page_dict, crop_box, orig_size)
 
                 page_dict["page"] = (ref.index + 1) if ref.index is not None else (pos + 1)
                 with write_lock:
